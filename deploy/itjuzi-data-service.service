@@ -1,0 +1,15 @@
+[Unit]
+Description=ITJuzi Data Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/itjuzi_data_service
+EnvironmentFile=/root/itjuzi_data_service/.env
+ExecStart=/root/itjuzi_data_service/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8101
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
