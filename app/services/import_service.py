@@ -754,6 +754,7 @@ class ImportService:
         *,
         source_platform: str,
         run: IngestRun,
+        record_raw_profile: bool = True,
     ) -> dict[str, int]:
         result = {"created": 0, "updated": 0, "skipped": 0, "processed": 0}
         for member in founding_team:
@@ -770,7 +771,7 @@ class ImportService:
                 run=run,
                 source_type="founding_team",
                 company_itjuzi_id=company.itjuzi_id,
-                record_raw_profile=True,
+                record_raw_profile=record_raw_profile,
             )
             result["processed"] += 1
             result["created"] += response.get("created", 0)
@@ -784,8 +785,11 @@ class ImportService:
         *,
         source_platform: str,
         run: IngestRun,
+        record_snapshot: bool = True,
+        record_founder_raw_profiles: bool = True,
     ) -> dict[str, Any]:
-        self._record_company_snapshot(run, data)
+        if record_snapshot:
+            self._record_company_snapshot(run, data)
         payload = normalize_company_payload(data, source_platform)
         if not payload.get("name"):
             return {
@@ -818,6 +822,7 @@ class ImportService:
                 founding_team,
                 source_platform=payload.get("source") or source_platform,
                 run=run,
+                record_raw_profile=record_founder_raw_profiles,
             )
             company.founder_count = founder_result["processed"]
             company.last_founder_sync_at = datetime.utcnow()
@@ -848,10 +853,23 @@ class ImportService:
             "old_values": old_values,
         }
 
-    def upsert_company(self, data: dict[str, Any], source_platform: str = "itjuzi") -> dict[str, Any]:
+    def upsert_company(
+        self,
+        data: dict[str, Any],
+        source_platform: str = "itjuzi",
+        *,
+        record_snapshot: bool = True,
+        record_founder_raw_profiles: bool = True,
+    ) -> dict[str, Any]:
         run = self._start_run(source_platform, "company_ingest")
         try:
-            response = self._upsert_company_impl(data, source_platform=source_platform, run=run)
+            response = self._upsert_company_impl(
+                data,
+                source_platform=source_platform,
+                run=run,
+                record_snapshot=record_snapshot,
+                record_founder_raw_profiles=record_founder_raw_profiles,
+            )
             self.db.commit()
             status = "done" if response["action"] != "error" else "failed"
             self._finish_run(
@@ -871,6 +889,9 @@ class ImportService:
         self,
         companies: list[dict[str, Any]],
         source_platform: str = "itjuzi",
+        *,
+        record_snapshot: bool = True,
+        record_founder_raw_profiles: bool = True,
     ) -> dict[str, Any]:
         run = self._start_run(source_platform, "company_batch_ingest")
         result = {
@@ -885,7 +906,13 @@ class ImportService:
 
         for item in companies:
             try:
-                response = self._upsert_company_impl(item, source_platform=source_platform, run=run)
+                response = self._upsert_company_impl(
+                    item,
+                    source_platform=source_platform,
+                    run=run,
+                    record_snapshot=record_snapshot,
+                    record_founder_raw_profiles=record_founder_raw_profiles,
+                )
                 self.db.commit()
                 result["created"] += response.get("created", 0)
                 result["updated"] += response.get("updated", 0)

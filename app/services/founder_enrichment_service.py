@@ -15,6 +15,7 @@ from app.models.candidate import Candidate
 from app.models.company import Company
 from app.models.ingest import CandidateSourceRecord
 from app.services.ai_merge_service import merge_candidate_bio, merge_text_fields
+from app.services.import_service import ImportService
 
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,30 @@ FOUNDER_HINTS = (
     "创始",
     "联合创始",
     "合伙人",
+)
+
+
+DEGREE_HINTS = (
+    "\u535a\u58eb",
+    "\u7855\u58eb",
+    "\u672c\u79d1",
+    "\u5b66\u58eb",
+    "phd",
+    "doctor",
+    "master",
+    "bachelor",
+    "mba",
+)
+
+SCHOOL_HINTS = (
+    "\u5927\u5b66",
+    "\u5b66\u9662",
+    "\u5b66\u6821",
+    "\u4e2d\u5b66",
+    "university",
+    "college",
+    "institute",
+    "school",
 )
 
 
@@ -146,6 +171,216 @@ def _sync_candidate_source_records(
                 fetched_at=datetime.utcnow(),
             )
         )
+
+
+def _split_timeline_segments(text: str | None) -> list[str]:
+    if not text:
+        return []
+    normalized = str(text).replace("\r", "\n")
+    raw_parts = re.split(r"[|\n]+", normalized)
+    segments = []
+    for part in raw_parts:
+        segment = _clean_text(part)
+        if not segment:
+            continue
+        if segment.startswith("[AI"):
+            continue
+        if segment.lower().startswith("education background:"):
+            continue
+        if segment.startswith("鏁欒偛鑳屾櫙"):
+            continue
+        segments.append(segment)
+    return segments
+
+
+def _parse_date_token(token: str | None, *, is_end: bool = False) -> date | None:
+    text = _clean_text(token)
+    if not text:
+        return None
+    lowered = text.lower()
+    if lowered in {"present", "current", "now", "\u81f3\u4eca", "\u4eca"}:
+        return None
+
+    match = re.match(r"(?P<year>\d{4})(?:[./-](?P<month>\d{1,2}))?", text)
+    if not match:
+        return None
+
+    year = int(match.group("year"))
+    month = int(match.group("month") or (12 if is_end else 1))
+    month = max(1, min(month, 12))
+    day = 28 if is_end and month == 2 else (30 if is_end and month in {4, 6, 9, 11} else (31 if is_end else 1))
+    return date(year, month, day)
+
+
+def _extract_date_range(segment: str) -> tuple[date | None, date | None, bool, str]:
+    pattern = re.compile(
+        r"^\s*(?P<start>\d{4}(?:[./-]\d{1,2})?)\s*[-—–~至到]+\s*(?P<end>\d{4}(?:[./-]\d{1,2})?|present|current|now|\u81f3\u4eca|\u4eca)\s+(?P<rest>.+)$",
+        re.IGNORECASE,
+    )
+    match = pattern.match(segment)
+    if not match:
+        return None, None, False, segment
+
+    end_text = match.group("end")
+    is_current = end_text.lower() in {"present", "current", "now"} or end_text in {"\u81f3\u4eca", "\u4eca"}
+    return (
+        _parse_date_token(match.group("start")),
+        _parse_date_token(end_text, is_end=True),
+        is_current,
+        _clean_text(match.group("rest")) or "",
+    )
+
+
+def _looks_like_education(segment: str) -> bool:
+    lowered = segment.lower()
+    return any(keyword.lower() in lowered for keyword in DEGREE_HINTS + SCHOOL_HINTS)
+
+
+def _extract_degree(text: str) -> str | None:
+    lowered = text.lower()
+    for keyword in DEGREE_HINTS:
+        if keyword.lower() in lowered:
+            return keyword
+    return None
+
+
+def _parse_education_segments(education_text: str | None) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for segment in _split_timeline_segments(education_text):
+        start_date, end_date, _, rest = _extract_date_range(segment)
+        if not rest or not _looks_like_education(rest):
+            continue
+
+        degree = _extract_degree(rest)
+        school_name = rest
+        major = None
+        if degree:
+            degree_index = rest.lower().find(degree.lower())
+            prefix = _clean_text(rest[:degree_index]) or rest
+            tokens = prefix.split()
+            if len(tokens) >= 3:
+                major = tokens[-1]
+                school_name = " ".join(tokens[:-1]) or prefix
+            else:
+                school_name = prefix
+
+        items.append(
+            {
+                "school_name": school_name,
+                "degree": degree,
+                "major": major,
+                "start_date": start_date,
+                "end_date": end_date,
+                "source": "ai_search",
+            }
+        )
+    return items
+
+
+def _parse_work_segments(work_text: str | None) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for segment in _split_timeline_segments(work_text):
+        start_date, end_date, is_current, rest = _extract_date_range(segment)
+        if not start_date or not rest or _looks_like_education(rest):
+            continue
+
+        tokens = rest.split()
+        if len(tokens) >= 3:
+            company_name = " ".join(tokens[:-1])
+            position = tokens[-1]
+        elif len(tokens) == 2:
+            company_name, position = tokens
+        else:
+            company_name, position = rest, None
+
+        items.append(
+            {
+                "company_name": company_name,
+                "position": position,
+                "start_date": start_date,
+                "end_date": end_date,
+                "is_current": is_current,
+            }
+        )
+    return items
+
+
+def _degree_rank(value: str | None) -> int:
+    text = (value or "").lower()
+    order = {
+        "\u5927\u4e13": 1,
+        "\u672c\u79d1": 2,
+        "\u5b66\u58eb": 2,
+        "bachelor": 2,
+        "\u7855\u58eb": 3,
+        "master": 3,
+        "mba": 3,
+        "\u535a\u58eb": 4,
+        "phd": 4,
+        "doctor": 4,
+    }
+    for key, rank in order.items():
+        if key in text:
+            return rank
+    return 0
+
+
+def _apply_candidate_structured_summary(
+    candidate: Candidate,
+    educations: list[dict[str, Any]],
+    work_experiences: list[dict[str, Any]],
+) -> bool:
+    changed = False
+
+    if educations:
+        latest_education = max(
+            educations,
+            key=lambda item: item.get("end_date") or item.get("start_date") or date.min,
+        )
+        if latest_education.get("degree") and _degree_rank(latest_education["degree"]) >= _degree_rank(candidate.highest_education):
+            if latest_education["degree"] != candidate.highest_education:
+                candidate.highest_education = latest_education["degree"]
+                changed = True
+        if latest_education.get("school_name") and not candidate.graduate_school:
+            candidate.graduate_school = latest_education["school_name"]
+            changed = True
+        if latest_education.get("major") and not candidate.major:
+            candidate.major = latest_education["major"]
+            changed = True
+
+    if work_experiences:
+        start_dates = [item.get("start_date") for item in work_experiences if item.get("start_date")]
+        if start_dates:
+            earliest_year = min(start_dates).year
+            work_years = max(0, date.today().year - earliest_year)
+            if not candidate.work_years or work_years > candidate.work_years:
+                candidate.work_years = work_years
+                changed = True
+
+    return changed
+
+
+def _sync_candidate_structured_resume(
+    db: Session,
+    candidate: Candidate,
+    *,
+    work_timeline_text: str | None,
+    education_text: str | None,
+) -> int:
+    service = ImportService(db)
+    created = 0
+    educations = _parse_education_segments(education_text)
+    work_experiences = _parse_work_segments(work_timeline_text)
+
+    if educations:
+        created += service._sync_educations(candidate, educations, "ai_search")
+    if work_experiences:
+        created += service._sync_work_experiences(candidate, work_experiences)
+
+    if _apply_candidate_structured_summary(candidate, educations, work_experiences):
+        created += 1
+
+    return created
 
 
 def _find_company_candidates(db: Session, company_id: int) -> list[Candidate]:
@@ -538,6 +773,7 @@ def _finalize_candidate_from_ai(
     candidate: Candidate,
     *,
     position: str | None,
+    work_timeline_text: str | None,
     resume_text: str | None,
     education_text: str | None,
     verified_sources: list[str],
@@ -592,6 +828,15 @@ def _finalize_candidate_from_ai(
         _sync_candidate_source_records(db, candidate, verified_sources)
         if verified_sources[0] and not candidate.source_url:
             candidate.source_url = verified_sources[0]
+        changed = True
+
+    structured_count = _sync_candidate_structured_resume(
+        db,
+        candidate,
+        work_timeline_text=work_timeline_text,
+        education_text=education_text,
+    )
+    if structured_count:
         changed = True
 
     candidate.search_status = "done"
@@ -654,6 +899,7 @@ def process_single_company(db: Session, company: Company, task_state: dict[str, 
                     db,
                     existing,
                     position=position,
+                    work_timeline_text=_clean_text(leader.get("resume_formatted")),
                     resume_text=resume_text,
                     education_text=_clean_text(leader.get("education")),
                     verified_sources=verified_sources,
@@ -689,6 +935,12 @@ def process_single_company(db: Session, company: Company, task_state: dict[str, 
             db.flush()
             if verified_sources:
                 _sync_candidate_source_records(db, candidate, verified_sources)
+            _sync_candidate_structured_resume(
+                db,
+                candidate,
+                work_timeline_text=_clean_text(leader.get("resume_formatted")),
+                education_text=_clean_text(leader.get("education")),
+            )
             stats["discovered"] += 1
             task_state["logs"].append(f"  发现新候选人: {name} ({position or 'unknown'})")
 
@@ -746,6 +998,7 @@ def process_single_company(db: Session, company: Company, task_state: dict[str, 
                 db,
                 candidate,
                 position=_clean_text(person.get("position")) or candidate.current_position,
+                work_timeline_text=_clean_text(person.get("resume_formatted")),
                 resume_text=resume_text,
                 education_text=_clean_text(person.get("education")),
                 verified_sources=verified_sources,
